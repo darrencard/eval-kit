@@ -41,14 +41,23 @@ from evalcore import BELOW, EVALS_COLUMNS, MEETS, NOISE, EvalError, check_word, 
 
 SCHEMA = "landing-loop/1"
 SKILL = "eval-kit"
-VERSION = "0.3.7"
+VERSION = "0.4.0"
 BET = re.compile(r"^[a-z0-9][a-z0-9-]{0,79}$")
 # Which eval figure a brief's metric names. Matched on the metric's words, never guessed beyond these.
 FIGURES = (
+    # First: "held-out pass rate, every run" names the every-run rate, not the pass rate.
+    ("every_run_rate", ("every time", "every run", "each run", "all runs", "all trials", "every trial", "pass^k")),
     ("autonomy_rate", ("autonomy", "without a person", "unassisted", "no person")),
     ("pass_rate", ("pass rate", "eval pass", "held-out", "holdout", "evals passed")),
 )
-LABELS = {"pass_rate": "Held-out pass rate", "autonomy_rate": "Tasks finished without a person"}
+LABELS = {
+    "pass_rate": "Held-out pass rate",
+    "autonomy_rate": "Tasks finished without a person",
+    "every_run_rate": "Held-out cases passed every run",
+}
+# Each judged figure's interval and the counts behind it, in the version row.
+INTERVAL = {"pass_rate": "pass_ci", "autonomy_rate": "autonomy_ci", "every_run_rate": "every_run_ci"}
+COUNTS = {"pass_rate": ("passed", "cases"), "autonomy_rate": ("tasks_unassisted", "tasks"), "every_run_rate": ("every_run_passed", "case_count")}
 
 
 def read_brief(path: Path) -> landing_brief.Brief:
@@ -88,17 +97,23 @@ def judge(brief: landing_brief.Brief, report: dict, as_of: str) -> dict[str, Any
         return {**base, "judged": None, "status": None, "note": note}
     value = latest[name]
     if value is None:
-        return {**base, "judged": name, "status": None, "value": None, "note": f"{LABELS[name]} is not computed for {latest['version']}."}
+        why = f"{LABELS[name]} is not computed for {latest['version']}."
+        if name == "every_run_rate":
+            why += " It needs each case run 2 or more times: add a `trial` column to the traces."
+        return {**base, "judged": name, "status": None, "value": None, "note": why}
     if brief.unit != "%":
         raise EvalError(f"the brief judges {LABELS[name].lower()}, a percent, but its bar is {brief.bar_text}.")
     prior = before[name] if before else None
-    ci = latest["pass_ci"] if name == "pass_rate" else latest["autonomy_ci"]
+    ci = latest[INTERVAL[name]]
     # The one rule (evalcore.check_word): the same word the run's own status and the page read.
     status = check_word(ci, brief.bar, brief.higher_is_better)
     notes = []
     if status == NOISE:
-        part, whole = (latest["passed"], latest["cases"]) if name == "pass_rate" else (latest["tasks_unassisted"], latest["tasks"])
-        notes.append(noise_reason(LABELS[name].lower(), part, whole, value, ci, brief.bar, brief.higher_is_better, "bar"))
+        part, whole = (latest[c] for c in COUNTS[name])
+        count = None
+        if name == "pass_rate" and latest.get("trials", 1) > 1:
+            count = f"{part} of {whole} runs ({latest['case_count']} cases, {latest['trials']} runs each, interval read on cases)"
+        notes.append(noise_reason(LABELS[name].lower(), part, whole, value, ci, brief.bar, brief.higher_is_better, "bar", count=count))
     if status != MEETS and datetime.date.fromisoformat(as_of) > datetime.date.fromisoformat(brief.by):
         notes.append(f"the date, {brief.by}, has passed")
     return {**base, "judged": name, "status": status, "value": value, "prior": prior, "note": "; ".join(notes)}
@@ -141,6 +156,9 @@ def evals_key(report: dict, brief: landing_brief.Brief, as_of: str) -> dict[str,
         figures[f"pass_rate@{v}"] = figure(row["pass_rate"], "%", src, row, as_of, led["pass_rate"], row["pass_ci"])
         if row["dev_pass_rate"] is not None:
             figures[f"dev_pass_rate@{v}"] = figure(row["dev_pass_rate"], "%", src, row, as_of, led["dev_pass_rate"])
+        if row.get("every_run_rate") is not None:
+            figures[f"every_run_rate@{v}"] = figure(row["every_run_rate"], "%", src, row, as_of, led["every_run_rate"], row["every_run_ci"])
+            figures[f"every_run_rate@{v}"]["trials"] = row["trials"]
         if row["autonomy_rate"] is not None:
             figures[f"autonomy_rate@{v}"] = figure(row["autonomy_rate"], "%", src, row, as_of, led["autonomy_rate"], row["autonomy_ci"])
         if row["cost_per_task"] is not None:
@@ -160,7 +178,10 @@ def evals_key(report: dict, brief: landing_brief.Brief, as_of: str) -> dict[str,
         "columns": list(EVALS_COLUMNS),
         "rows": [{c: row[c] for c in EVALS_COLUMNS} for row in report["versions"]],
         "figures": figures,
-        "promotion": {k: p[k] for k in ("promote", "reason", "champion", "challenger", "delta", "new_failures", "within_noise")} if p else None,
+        "promotion": {k: p[k] for k in ("promote", "reason", "champion", "challenger", "delta", "new_failures", "within_noise")}
+        | ({"newly_flaky": p["newly_flaky"]} if p.get("newly_flaky") else {})
+        if p
+        else None,
         "calibration": {k: report["calibration"][k] for k in ("calibrated", "agreement", "false_accepts")} if report["calibration"] else None,
         "clusters": [{k: c[k] for k in ("id", "label", "size", "share")} for c in report["clusters"]],
         "cost": cost_note(report),

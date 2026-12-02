@@ -91,6 +91,8 @@ class Trace:
     input: str = ""
     output: str = ""
     note: str = ""
+    # One run of a case when the same case is run more than once (eval rows only). Empty when each case runs once.
+    trial: str = ""
     extra: dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -108,7 +110,7 @@ class Trace:
 REQUIRED = ("kind", "id", "version", "run_at")
 
 
-COLUMNS = (*REQUIRED, "split", "passed", "score", "succeeded", "human_stepped_in", "cost_usd", "input", "output", "note")
+COLUMNS = (*REQUIRED, "split", "trial", "passed", "score", "succeeded", "human_stepped_in", "cost_usd", "input", "output", "note")
 
 
 def wilson(part: float, whole: int, z: float = 1.96) -> tuple[float, float]:
@@ -168,17 +170,21 @@ def cases_to_clear(rate: float, bar: float, higher_is_better: bool = True, limit
     return hi
 
 
-def noise_reason(what: str, part: int, whole: int, rate: float, ci: tuple | list, bar: float, higher_is_better: bool = True, noun: str = "target") -> str:
+def noise_reason(
+    what: str, part: int, whole: int, rate: float, ci: tuple | list, bar: float, higher_is_better: bool = True, noun: str = "target", count: str | None = None
+) -> str:
     """Why a rate is too close to call: its 95% interval reaches both sides of the target, and the case count at the
-    same rate whose interval would settle it, one way or the other."""
+    same rate whose interval would settle it, one way or the other. `count` replaces "{part} of {whole}" when the
+    interval is read on cases but the rate is counted on runs."""
     good = rate > bar if higher_is_better else rate < bar
+    counted = count or f"{part} of {whole}"
     if rate == bar or good:
         side = "under" if higher_is_better else "over"
-        text = f"{what} {rate:g}% meets the {bar:g}% {noun} only as a point estimate: {part} of {whole} has a 95% interval of "
+        text = f"{what} {rate:g}% meets the {bar:g}% {noun} only as a point estimate: {counted} has a 95% interval of "
         text += f"{ci[0]:g}% to {ci[1]:g}%, which reaches {side} it"
     else:
         side = "over" if higher_is_better else "under"
-        text = f"{what} {rate:g}% is short of the {bar:g}% {noun}, but {part} of {whole} has a 95% interval of "
+        text = f"{what} {rate:g}% is short of the {bar:g}% {noun}, but {counted} has a 95% interval of "
         text += f"{ci[0]:g}% to {ci[1]:g}%, which reaches {side} it, so it is not confirmed below"
     if rate == bar:
         way = "above" if higher_is_better else "below"
@@ -216,12 +222,39 @@ def load_traces(path: Path, mapping: dict[str, str] | None = None) -> list[Trace
     if missing:
         raise EvalError(f"{path.name} is missing column(s) {', '.join(missing)}. Map yours with --map, or see references/trace-schema.md.")
     rows: list[Trace] = []
-    seen: set[tuple[str, str, str]] = set()
+    seen: set[tuple[str, str, str, str]] = set()
     for n, raw in records:
         rows.append(_row({rename.get(k, k): v for k, v in raw.items()}, n, seen))
     if not rows:
         raise EvalError(f"{path.name} has no rows.")
+    for v in {t.version for t in rows}:
+        trials(rows, v)  # refuses uneven trial counts at load, before any figure is computed
     return rows
+
+
+def by_case(rows: list[Trace]) -> dict[str, list[Trace]]:
+    """Eval rows grouped by case id, each case's runs in trial order."""
+    out: dict[str, list[Trace]] = {}
+    for t in rows:
+        out.setdefault(t.id, []).append(t)
+    for runs in out.values():
+        runs.sort(key=lambda t: (t.trial, t.line))
+    return out
+
+
+def trials(traces: list[Trace], version: str) -> int:
+    """How many times each eval case ran in this version: 1 when each case runs once. Every case in a version runs
+    the same number of times, or the file is refused naming the case, so k is one number and every-run rates compare."""
+    cases = by_case([t for t in traces if t.kind == "eval" and t.version == version])
+    counts = {i: len(r) for i, r in cases.items()}
+    if not counts:
+        return 1
+    k = max(counts.values())
+    short = sorted(i for i, c in counts.items() if c != k)
+    if short:
+        i = short[0]
+        raise EvalError(f"version {version}: case {i!r} ran {counts[i]} time(s) and other cases ran {k}. Every case runs the same number of trials.")
+    return k
 
 
 def _cell(value: Any) -> str:
@@ -277,12 +310,17 @@ def _row(r: dict[str, str], n: int, seen: set[tuple[str, str, str]]) -> Trace:
         raise EvalError(f"line {n}: `kind` is {r['kind']!r}; use eval or production (test, offline, prod, live and online also read).")
     if not DATE.match(r["run_at"]):
         raise EvalError(f"line {n}: `run_at` is {r['run_at']!r}; use YYYY-MM-DD.")
-    key = (kind, r["version"], r["id"])
+    trial = r.get("trial", "")
+    if trial and kind != "eval":
+        raise EvalError(f"line {n}: production row {r['id']!r} has a trial; trials apply to eval cases only.")
+    key = (kind, r["version"], r["id"], trial)
     if key in seen:
-        raise EvalError(f"line {n}: {kind} id {r['id']!r} appears twice in version {r['version']!r}.")
+        again = f"trial {trial!r} of {kind} id {r['id']!r}" if trial else f"{kind} id {r['id']!r}"
+        hint = "" if trial or kind != "eval" else " To run a case more than once, add a `trial` column."
+        raise EvalError(f"line {n}: {again} appears twice in version {r['version']!r}.{hint}")
     seen.add(key)
     text = {c: r.get(c, "") for c in ("input", "output", "note")}
-    t = Trace(line=n, kind=kind, id=r["id"], version=r["version"], run_at=r["run_at"], **text)
+    t = Trace(line=n, kind=kind, id=r["id"], version=r["version"], run_at=r["run_at"], trial=trial, **text)
     if kind == "eval":
         t.split = r.get("split", "").lower()
         if t.split not in SPLITS:

@@ -38,6 +38,8 @@ TRACES = FIX / "acme_quote_traces.csv"
 SEAL = FIX / "acme_holdout.seal.json"
 JUDGE = FIX / "acme_judge_scores.csv"
 LENIENT = FIX / "acme_judge_scores_lenient.csv"
+TRIAL_TRACES = FIX / "acme_quote_trials.csv"
+TRIAL_SEAL = FIX / "acme_trials_holdout.seal.json"
 EM_DASH = chr(0x2014)
 sys.path.insert(0, str(SCRIPTS))
 sys.path.insert(0, str(ROOT / "evals"))
@@ -95,7 +97,8 @@ class Fixture(Temp):
     def test_committed_fixture_matches_a_fresh_run(self) -> None:
         with redirect_stdout(io.StringIO()):
             make_fixture.main(["--out", str(self.tmp)])
-        for name in ("acme_quote_traces.csv", "acme_holdout.seal.json", "acme_judge_scores.csv", "acme_judge_scores_lenient.csv"):
+        names = ("acme_quote_traces.csv", "acme_holdout.seal.json", "acme_judge_scores.csv", "acme_judge_scores_lenient.csv")
+        for name in (*names, "acme_quote_trials.csv", "acme_trials_holdout.seal.json"):
             self.assertEqual((self.tmp / name).read_bytes(), (FIX / name).read_bytes(), name)
 
     def test_fixture_shape(self) -> None:
@@ -653,6 +656,135 @@ class OneRule(unittest.TestCase):
         self.assertEqual((status, blocking), ("not confirmed: too close to call", True))
 
 
+class Trials(Temp):
+    """Each case run k times: the every-run rate is counted, the pass-rate interval is read on cases, and one-run
+    files read exactly as before."""
+
+    def trial_args(self, **kw) -> argparse.Namespace:
+        return args(TRIAL_TRACES, seal=str(TRIAL_SEAL), judge_scores=None, target=70.0, **kw)
+
+    def rows(self, cases: dict[str, list[bool]], version: str = "v1", split: str = "holdout") -> list[dict[str, str]]:
+        out = []
+        for i, runs in cases.items():
+            for n, ok in enumerate(runs, start=1):
+                out.append({"kind": "eval", "id": i, "trial": str(n), "version": version, "run_at": "2026-11-01", "split": split, "passed": str(ok).lower()})
+        return out
+
+    def test_every_run_rate_is_counted_from_the_runs(self) -> None:
+        rep = report.build(self.trial_args())
+        latest = rep["versions"][-1]
+        by: dict[str, list[bool]] = {}
+        for r in read_rows(TRIAL_TRACES):
+            if r["version"] == "v1.4" and r["split"] == "holdout":
+                by.setdefault(r["id"], []).append(r["passed"] == "true")
+        every = sum(all(v) for v in by.values())
+        flaky = sum(any(v) and not all(v) for v in by.values())
+        self.assertEqual((latest["trials"], latest["case_count"], latest["cases"]), (5, len(by), 5 * len(by)))
+        self.assertEqual((latest["every_run_passed"], latest["flaky"], latest["always_failed"]), (every, flaky, len(by) - every - flaky))
+        self.assertEqual(latest["every_run_ci"], wilson(every, len(by)))
+        # Counted, not p^k: the fixture's every-run rate is far above the pass rate to the fifth power.
+        self.assertGreater(latest["every_run_rate"], (latest["pass_rate"] / 100) ** 5 * 100)
+
+    def test_pass_rate_interval_is_read_on_cases_not_runs(self) -> None:
+        latest = report.build(self.trial_args())["versions"][-1]
+        self.assertEqual(latest["pass_ci"], wilson(latest["passed"] / 5, latest["case_count"]))
+        # Read on runs, it would claim five times the evidence: a narrower interval.
+        on_runs = wilson(latest["passed"], latest["cases"])
+        self.assertGreater(latest["pass_ci"][1] - latest["pass_ci"][0], on_runs[1] - on_runs[0])
+
+    def test_one_run_per_case_computes_no_every_run_rate(self) -> None:
+        latest = report.build(args())["versions"][-1]
+        self.assertEqual(latest["trials"], 1)
+        self.assertIsNone(latest["every_run_rate"])
+        self.assertNotIn("every_run_rate", latest["ledger"])
+
+    def test_uneven_trials_are_refused_naming_the_case(self) -> None:
+        rows = self.rows({"a": [True] * 3, "b": [True, False]})
+        with self.assertRaises(EvalError) as ctx:
+            load_traces(write_rows(rows, self.tmp / "t.csv"))
+        self.assertIn("'b' ran 2 time(s)", str(ctx.exception))
+
+    def test_a_repeated_trial_is_refused(self) -> None:
+        rows = self.rows({"a": [True, False]})
+        rows[1]["trial"] = "1"
+        with self.assertRaises(EvalError) as ctx:
+            load_traces(write_rows(rows, self.tmp / "t.csv"))
+        self.assertIn("trial '1' of eval id 'a' appears twice", str(ctx.exception))
+
+    def test_a_repeated_case_without_trials_points_at_the_column(self) -> None:
+        rows = read_rows()
+        rows.append(dict(rows[0]))
+        with self.assertRaises(EvalError) as ctx:
+            load_traces(write_rows(rows, self.tmp / "t.csv"))
+        self.assertIn("add a `trial` column", str(ctx.exception))
+
+    def test_a_trial_on_a_production_row_is_refused(self) -> None:
+        rows = read_rows()
+        for r in rows:
+            r["trial"] = ""
+        prod = next(r for r in rows if r["kind"] == "production")
+        prod["trial"] = "1"
+        with self.assertRaises(EvalError) as ctx:
+            load_traces(write_rows(rows, self.tmp / "t.csv"))
+        self.assertIn("trials apply to eval cases only", str(ctx.exception))
+
+    def test_promotion_counts_only_clean_flips_and_names_new_flakiness(self) -> None:
+        champ = {"a": [True] * 3, "b": [True] * 3, "c": [False] * 3, "d": [True, False, True]}
+        chall = {"a": [True] * 3, "b": [True, False, True], "c": [True] * 3, "d": [True] * 3}
+        rows = self.rows(champ, "v1") + [dict(r, run_at="2026-11-02") for r in self.rows(chall, "v2")]
+        v = holdout.judge_promotion(load_traces(write_rows(rows, self.tmp / "t.csv")), "v1", "v2")
+        self.assertEqual((v.new_failures, v.newly_flaky, v.gained), ([], ["b"], ["c"]))
+        self.assertTrue(v.promote)
+        # A case that passed every run and now passes none is a new failure, and blocks.
+        rows = [dict(r, passed="false") if r["version"] == "v2" and r["id"] == "a" else r for r in rows]
+        v = holdout.judge_promotion(load_traces(write_rows(rows, self.tmp / "t.csv")), "v1", "v2")
+        self.assertEqual(v.new_failures, ["a"])
+        self.assertFalse(v.promote)
+
+    def test_the_brief_can_judge_the_every_run_rate(self) -> None:
+        import landing
+
+        row = {"version": "v1", "every_run_rate": 90.0, "every_run_ci": wilson(27, 30), "every_run_passed": 27, "case_count": 30}
+        rep = {"versions": [row]}
+        words = {}
+        for bar in (70, 80, 97):
+            path = self.tmp / f"brief{bar}.md"
+            path.write_text((FIX / "acme_brief_every_run.md").read_text().replace("**Bar:** 50%", f"**Bar:** {bar}%"))
+            against = landing.judge(landing.read_brief(path), rep, "2026-11-20")
+            self.assertEqual(against["judged"], "every_run_rate")
+            words[bar] = against["status"]
+        self.assertEqual(words, {70: "meets target", 80: "not confirmed: too close to call", 97: "below target"})
+
+    def test_a_brief_on_the_every_run_rate_with_one_run_says_what_to_add(self) -> None:
+        import landing
+
+        rep = report.build(args())
+        against = landing.judge(landing.read_brief(FIX / "acme_brief_every_run.md"), rep, "2026-11-20")
+        self.assertIsNone(against["status"])
+        self.assertIn("add a `trial` column", against["note"])
+
+    def test_the_record_carries_the_every_run_figure_with_its_k(self) -> None:
+        import landing
+
+        rep = report.build(self.trial_args())
+        key = landing.evals_key(rep, landing.read_brief(FIX / "acme_brief_every_run.md"), "2026-11-20")
+        fig = key["figures"]["every_run_rate@v1.4"]
+        self.assertEqual((fig["trials"], fig["value"]), (5, rep["versions"][-1]["every_run_rate"]))
+        self.assertEqual(key["against_brief"]["judged"], "every_run_rate")
+        self.assertEqual(key["columns"], list(evalcore.EVALS_COLUMNS))
+
+    def test_page_and_text_say_every_time_with_the_counts(self) -> None:
+        import render_html
+
+        rep = report.build(self.trial_args())
+        latest = rep["versions"][-1]
+        md = report.markdown(rep)
+        self.assertIn(f"{latest['every_run_passed']} of {latest['case_count']} held-out cases passed every one of their 5 runs", md)
+        page = render_html.render(rep)
+        self.assertIn("Right every time", page)
+        self.assertIn(f"{latest['every_run_passed']} of {latest['case_count']} cases pass all 5 runs", page)
+
+
 class OneCommand(Temp):
     def copy_traces(self) -> Path:
         dst = self.tmp / "traces.csv"
@@ -760,8 +892,8 @@ class Hygiene(unittest.TestCase):
     def test_versions_in_step(self) -> None:
         plugin = json.loads((ROOT / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
         skill = (ROOT / "skills" / "eval-kit" / "SKILL.md").read_text(encoding="utf-8")
-        self.assertEqual(plugin["version"], "0.3.7")
-        self.assertIn('version: "0.3.7"', skill)
+        self.assertEqual(plugin["version"], "0.4.0")
+        self.assertIn('version: "0.4.0"', skill)
 
 
 if __name__ == "__main__":

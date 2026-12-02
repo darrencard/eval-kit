@@ -6,6 +6,8 @@ assistant that drafts quotes and chases invoices. Every figure the fixture produ
 
 Seeded, so the output is the same on every run. The tests check the committed files match a fresh run.
 
+A second file, acme_quote_trials.csv, runs each eval case 5 times (a `trial` column), for the every-run rate.
+
 Usage:
   python3 evals/make_fixture.py [--out evals/fixtures]
 """
@@ -109,6 +111,54 @@ def rows() -> list[dict[str, str]]:
     return out
 
 
+TRIALS = 5
+TRIALS_SEED = 20261202
+# Each case's chance of passing one run, by version: most always pass, some pass only sometimes, some never do.
+# v1.4 keeps every always-pass case and fixes half the sometimes ones, so it promotes on a clean flip.
+TRIAL_MIX = ((1.0, 0.55), (0.6, 0.25), (0.0, 0.20))
+
+
+def trial_rows() -> list[dict[str, str]]:
+    """Eval cases run 5 times each, for the every-run rate. Separate seed, so the one-run fixture never moves."""
+    rng = random.Random(TRIALS_SEED)
+    ids = [f"r{n:03d}" for n in range(1, 101)]
+    splits = holdout.assign_splits(ids, 0.4)
+    inputs = {i: f"Draft quote: {JOBS[n % len(JOBS)]} for customer C{300 + n}" for n, i in enumerate(ids)}
+    chance: dict[str, float] = {}
+    for i in ids:
+        x, acc = rng.random(), 0.0
+        for p, share in TRIAL_MIX:
+            acc += share
+            if x < acc:
+                chance[i] = p
+                break
+        else:
+            chance[i] = TRIAL_MIX[-1][0]
+    out: list[dict[str, str]] = []
+    for version, run_at in (("v1.3", "2026-10-15"), ("v1.4", "2026-11-15")):
+        if version == "v1.4":
+            chance = {i: (1.0 if p == 0.6 and rng.random() < 0.5 else p) for i, p in chance.items()}
+        for i in ids:
+            for trial in range(1, TRIALS + 1):
+                ok = rng.random() < chance[i]
+                mode = MODES[rng.randrange(len(MODES))]
+                out.append(
+                    {
+                        "kind": "eval",
+                        "id": i,
+                        "trial": str(trial),
+                        "version": version,
+                        "run_at": run_at,
+                        "split": splits[i],
+                        "passed": "true" if ok else "false",
+                        "input": inputs[i],
+                        "output": "Quote drafted with line items and total" if ok else f"Quote drafted: {mode[0]}",
+                        "note": "" if ok else mode[1],
+                    }
+                )
+    return out
+
+
 def judge_scores(lenient: bool) -> list[dict[str, str]]:
     """A calibrated judge agrees with every human rubric. The lenient one waves through the invented part."""
     out = []
@@ -140,7 +190,12 @@ def main(argv: list[str] | None = None) -> None:
     cases = holdout.holdout_cases(load_traces(traces))
     seal = {"seal": holdout.seal(cases), "cases": len(cases), "ids": sorted(cases)}
     (out / "acme_holdout.seal.json").write_text(json.dumps(seal, indent=2) + "\n", encoding="utf-8")
-    print(f"fixture: wrote {traces.name}, judge scores and the seal to {out}")
+    trial_traces = out / "acme_quote_trials.csv"
+    write_csv(trial_traces, trial_rows())
+    cases = holdout.holdout_cases(load_traces(trial_traces))
+    seal = {"seal": holdout.seal(cases), "cases": len(cases), "ids": sorted(cases)}
+    (out / "acme_trials_holdout.seal.json").write_text(json.dumps(seal, indent=2) + "\n", encoding="utf-8")
+    print(f"fixture: wrote {traces.name}, {trial_traces.name}, judge scores and both seals to {out}")
 
 
 if __name__ == "__main__":

@@ -32,7 +32,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from evalcore import EvalError, Trace, fnv1a, load_traces, parse_map, pct, versions, wilson  # noqa: E402
+from evalcore import EvalError, Trace, by_case, fnv1a, load_traces, parse_map, pct, versions, wilson  # noqa: E402
 
 # The holdout must be at least this share of each version's eval cases, or it is too thin to say anything.
 MIN_HOLDOUT_SHARE = 0.2
@@ -133,6 +133,8 @@ class Verdict:
     regressions: list[str]
     gained: list[str] = field(default_factory=list)
     within_noise: bool = False
+    # Cases the champion passed every run and the challenger passes only some runs (2 or more runs per case only).
+    newly_flaky: list[str] = field(default_factory=list)
 
 
 def judge_promotion(traces: list[Trace], champion: str, challenger: str) -> Verdict:
@@ -140,26 +142,47 @@ def judge_promotion(traces: list[Trace], champion: str, challenger: str) -> Verd
     the champion passed. Refusals, in order: different coverage is not a comparison; a new failure is a
     regression the average can hide; a tie or a loss goes to the champion."""
 
-    def held(v: str) -> dict[str, Trace]:
-        return {t.id: t for t in traces if t.kind == "eval" and t.version == v and t.split == "holdout"}
+    def held(v: str) -> dict[str, list[Trace]]:
+        return by_case([t for t in traces if t.kind == "eval" and t.version == v and t.split == "holdout"])
+
+    def passed(runs: list[Trace]) -> int:
+        return sum(t.is_pass for t in runs)
+
+    def mean_score(runs: list[Trace]) -> float | None:
+        scores = [t.score for t in runs]
+        return None if any(x is None for x in scores) else sum(scores) / len(scores)  # type: ignore[arg-type]
 
     a, b = held(champion), held(challenger)
     if not a or not b:
         missing = champion if not a else challenger
         raise EvalError(f"version {missing} has no holdout rows to compare.")
-    rate_a = pct(sum(t.is_pass for t in a.values()), len(a))
-    rate_b = pct(sum(t.is_pass for t in b.values()), len(b))
+    # Rates count runs; intervals are read on cases, since runs of one case are not independent. With one run per
+    # case both are the plain case counts.
+    runs_a, runs_b = sum(len(r) for r in a.values()), sum(len(r) for r in b.values())
+    pass_a, pass_b = sum(passed(r) for r in a.values()), sum(passed(r) for r in b.values())
+    rate_a, rate_b = pct(pass_a, runs_a), pct(pass_b, runs_b)
     base = {"champion": champion, "challenger": challenger, "champion_rate": rate_a, "challenger_rate": rate_b, "delta": round(rate_b - rate_a, 1)}
     # Direction, not size: when each rate sits inside the other's 95% interval the gain is real cases but not a
     # measured margin, and the report says so.
-    lo_a, hi_a = wilson(sum(t.is_pass for t in a.values()), len(a))
-    lo_b, hi_b = wilson(sum(t.is_pass for t in b.values()), len(b))
+    lo_a, hi_a = wilson(pass_a * len(a) / runs_a, len(a))
+    lo_b, hi_b = wilson(pass_b * len(b) / runs_b, len(b))
     base["within_noise"] = lo_a <= rate_b <= hi_a or lo_b <= rate_a <= hi_b
-    base["gained"] = sorted(i for i in a if i in b and not a[i].is_pass and b[i].is_pass)
+
+    def every(runs: list[Trace]) -> bool:
+        return passed(runs) == len(runs)
+
+    def none(runs: list[Trace]) -> bool:
+        return passed(runs) == 0
+
+    # With several runs a case counts as gained or newly failed only on a clean flip (no run passed to every run
+    # passed, or back), so run-to-run noise never blocks a promotion; a case that slips from every run to some runs is
+    # named as newly flaky.
+    base["gained"] = sorted(i for i in a if i in b and none(a[i]) and every(b[i]))
     if set(a) != set(b):
         return Verdict(False, "champion and challenger must run the same held-out cases", new_failures=[], regressions=[], **base)
-    new_failures = sorted(i for i in a if a[i].is_pass and not b[i].is_pass)
-    regressions = sorted(i for i in a if a[i].score is not None and b[i].score is not None and b[i].score < a[i].score and b[i].is_pass)
+    new_failures = sorted(i for i in a if every(a[i]) and none(b[i]))
+    base["newly_flaky"] = sorted(i for i in a if every(a[i]) and not every(b[i]) and not none(b[i]))
+    regressions = sorted(i for i in a if (sa := mean_score(a[i])) is not None and (sb := mean_score(b[i])) is not None and sb < sa and every(b[i]))
     if new_failures:
         reason = f"challenger fails {len(new_failures)} held-out case(s) the champion passed"
         return Verdict(False, reason, new_failures=new_failures, regressions=regressions, **base)

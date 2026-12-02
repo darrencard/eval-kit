@@ -46,11 +46,13 @@ from evalcore import (  # noqa: E402
     EvalError,
     Ledger,
     Trace,
+    by_case,
     check_word,
     load_traces,
     noise_reason,
     parse_map,
     pct,
+    trials,
     versions,
     wilson,
 )
@@ -90,7 +92,35 @@ def version_row(traces: list[Trace], v: str) -> dict[str, Any]:
     row["autonomy_rate"] = pct(row["tasks_unassisted"], row["tasks"]) if prod else None
     row["pass_ci"] = wilson(row["passed"], row["cases"])
     row["autonomy_ci"] = wilson(row["tasks_unassisted"], row["tasks"]) if prod else None
+    row.update(every_run(held, trials(traces, v)))
+    if row["trials"] > 1:
+        # Runs of one case are not independent, so the interval is read on cases, not runs: the per-case pass
+        # share summed over cases, out of the case count. Reading it on runs would claim k times the evidence.
+        row["pass_ci"] = wilson(row["passed"] / row["trials"], row["case_count"])
     return row
+
+
+def every_run(held: list[Trace], k: int) -> dict[str, Any]:
+    """The held-out cases that passed every one of their k runs, counted, never estimated as p^k (runs of the same
+    case are not independent). With one run per case it is not computed: one run cannot say a case passes every time."""
+    cases = by_case(held)
+    out: dict[str, Any] = {"trials": k, "case_count": len(cases)}
+    if k < 2:
+        return {**out, "every_run_passed": None, "every_run_rate": None, "every_run_ci": None, "flaky": None, "always_failed": None}
+    passes = {i: sum(t.is_pass for t in runs) for i, runs in cases.items()}
+    out["every_run_passed"] = sum(1 for n in passes.values() if n == k)
+    out["every_run_rate"] = pct(out["every_run_passed"], len(cases))
+    out["every_run_ci"] = wilson(out["every_run_passed"], len(cases))
+    # Counts only: which held-out cases fail stays unread, so the holdout stays sealed.
+    out["flaky"] = sum(1 for n in passes.values() if 0 < n < k)
+    out["always_failed"] = sum(1 for n in passes.values() if n == 0)
+    return out
+
+
+def flaky_development(traces: list[Trace], v: str) -> list[str]:
+    """Development cases that passed some runs and failed others: readable, unlike held-out ones."""
+    cases = by_case([t for t in traces if t.kind == "eval" and t.version == v and t.split == "development"])
+    return sorted(i for i, runs in cases.items() if len(runs) > 1 and 0 < sum(t.is_pass for t in runs) < len(runs))
 
 
 FAIL_ON = ("below-target", "not-met", "blocking")
@@ -140,7 +170,7 @@ def decide_status(
     # A seal, a judge or a gap leaves the run unconfirmed whatever the range says; a rate far under only blocks.
     unconfirmed = len(reasons) > (1 if blocking else 0)
     if word == NOISE:
-        reasons.append(noise_reason("held-out pass rate", latest["passed"], latest["cases"], rate, latest["pass_ci"], target))
+        reasons.append(noise_reason("held-out pass rate", latest["passed"], latest["cases"], rate, latest["pass_ci"], target, count=run_count(latest)))
     if unconfirmed:
         return None, blocking, reasons
     if word == NOISE:
@@ -148,6 +178,13 @@ def decide_status(
     lo = latest["pass_ci"][0]
     why = f"held-out pass rate {rate:g}% meets the {target:g}% target on a sealed holdout, and its 95% interval does not reach under it (low end {lo:g}%)"
     return MEETS, False, [why]
+
+
+def run_count(row: dict) -> str | None:
+    """How a pass rate over repeated runs is counted, for the noise reason; None with one run per case."""
+    if row.get("trials", 1) < 2:
+        return None
+    return f"{row['passed']} of {row['cases']} runs ({row['case_count']} cases, {row['trials']} runs each, interval read on cases)"
 
 
 def status_text(status: str | None) -> str:
@@ -188,14 +225,19 @@ def build(args: argparse.Namespace) -> dict[str, Any]:
     ledger = Ledger(src, args.illustrative)
     for r in rows:
         v = r["version"]
-        r["ledger"] = {
-            "pass_rate": ledger.add(
-                f"Held-out pass rate ({v})",
-                r["pass_rate"],
+        basis = f"{r['passed']} of {r['cases']} holdout eval rows passed; 95% interval {r['pass_ci'][0]:g} to {r['pass_ci'][1]:g}"
+        if r.get("trials", 1) > 1:
+            basis += f", read on {r['case_count']} cases ({r['trials']} runs each)"
+        r["ledger"] = {"pass_rate": ledger.add(f"Held-out pass rate ({v})", r["pass_rate"], "%", basis)}
+        if r.get("every_run_rate") is not None:
+            r["ledger"]["every_run_rate"] = ledger.add(
+                f"Held-out cases passed every run ({v})",
+                r["every_run_rate"],
                 "%",
-                f"{r['passed']} of {r['cases']} holdout eval rows passed; 95% interval {r['pass_ci'][0]:g} to {r['pass_ci'][1]:g}",
-            ),
-        }
+                f"{r['every_run_passed']} of {r['case_count']} holdout cases passed all {r['trials']} runs, counted; "
+                f"95% interval {r['every_run_ci'][0]:g} to {r['every_run_ci'][1]:g}; "
+                f"{r['flaky']} passed some runs and failed others, {r['always_failed']} failed every run",
+            )
         if r["dev_pass_rate"] is not None:
             r["ledger"]["dev_pass_rate"] = ledger.add(
                 f"Development pass rate ({v})", r["dev_pass_rate"], "%", f"{r['dev_passed']} of {r['dev_cases']} development eval rows passed"
@@ -229,6 +271,7 @@ def build(args: argparse.Namespace) -> dict[str, Any]:
         "promotion": asdict(verdict) if verdict else None,
         "calibration": calib,
         "clusters": clusters.cluster(failed, clusters.passes(traces, latest["version"])),
+        "flaky_development": flaky_development(traces, latest["version"]),
         "held_out_failures_unread": held_failed,
         "warnings": warnings,
         "ledger": ledger.rows,
@@ -308,13 +351,21 @@ def markdown(report: dict, evals: dict | None = None, brief: Any = None, owner: 
             out.append(f"Against the landing brief: {a['note']}")
         out.append("")
     lo, hi = latest["pass_ci"]
+    unit = "held-out cases" if latest.get("trials", 1) < 2 else f"held-out runs, {latest['case_count']} cases run {latest['trials']} times each,"
     line = (
-        f"Version {latest['version']} passes {latest['passed']} of {latest['cases']} held-out cases ({latest['pass_rate']:g}%, "
+        f"Version {latest['version']} passes {latest['passed']} of {latest['cases']} {unit} ({latest['pass_rate']:g}%, "
         f"95% interval {lo:g} to {hi:g}) [{led['pass_rate']}]"
     )
     if latest["dev_pass_rate"] is not None:
         line += f", against {latest['dev_pass_rate']:g}% on development [{led['dev_pass_rate']}]"
     out.append(line + ".")
+    if latest.get("every_run_rate") is not None:
+        elo, ehi = latest["every_run_ci"]
+        out.append(
+            f"{latest['every_run_passed']} of {latest['case_count']} held-out cases passed every one of their {latest['trials']} runs "
+            f"({latest['every_run_rate']:g}%, 95% interval {elo:g} to {ehi:g}) [{led['every_run_rate']}]. "
+            f"{latest['flaky']} passed some runs and failed others; {latest['always_failed']} failed every run."
+        )
     if latest["autonomy_rate"] is not None:
         out.append(
             f"It finished {latest['tasks_unassisted']} of {latest['tasks']} production tasks with no person stepping in "
@@ -336,6 +387,8 @@ def markdown(report: dict, evals: dict | None = None, brief: Any = None, owner: 
             out += ["Each rate sits inside the other's 95% interval, so read the gain as direction, not size. More held-out cases would measure it.", ""]
         if p["new_failures"]:
             out += [f"New held-out failures: {', '.join(p['new_failures'])}.", ""]
+        if p.get("newly_flaky"):
+            out += [f"Passed every run under {p['champion']}, now fails some runs: {', '.join(p['newly_flaky'])}.", ""]
     out += ["## By version", "", "| Version | Run | Held-out pass | Development pass | Without a person | Cost per task |"]
     out.append("|---|---|---|---|---|---|")
     for r in report["versions"]:
@@ -359,6 +412,8 @@ def markdown(report: dict, evals: dict | None = None, brief: Any = None, owner: 
                 out.append(f"- {c['id']} `{e['trace']}`: {e['text']}")
     else:
         out.append("No failures to read.")
+    if report.get("flaky_development"):
+        out += ["", f"Development cases that passed some runs and failed others: {', '.join(report['flaky_development'])}."]
     out += ["", f"{report['held_out_failures_unread']} held-out failure(s) are counted above and not read, so the holdout stays sealed.", ""]
     c = report["calibration"]
     out += ["## Judge calibration", ""]
@@ -371,6 +426,9 @@ def markdown(report: dict, evals: dict | None = None, brief: Any = None, owner: 
         )
     out += ["", "## What these figures support", ""]
     out.append(f"- Say: the held-out pass rate for {latest['version']}, with its case count. Quote autonomy only beside it.")
+    if latest.get("every_run_rate") is not None:
+        k = latest["trials"]
+        out.append(f"- Say: the share of held-out cases that passed all {k} runs, as counted. Do not say it holds beyond {k} runs.")
     out.append("- Do not say: a development pass rate as the headline, a gain without a promotion verdict that allows it, or a cause for any change.")
     if report["warnings"]:
         out += ["", "## Warnings", ""] + [f"- {w}" for w in report["warnings"]]

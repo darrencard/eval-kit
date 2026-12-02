@@ -9,6 +9,7 @@ One file per AI feature, as CSV or as JSONL (one JSON object per line; nested ke
 | `version` | all | Yes | The prompt, model or pipeline version that produced the row |
 | `run_at` | all | Yes | YYYY-MM-DD. A version's run date is its latest row |
 | `split` | eval | Yes | `development` or `holdout`. A case never changes split |
+| `trial` | eval | No | Which run of the case, when each case runs more than once. Every case in a version runs the same number of times. Leave the column out when each case runs once |
 | `passed` | eval | One of | `true` or `false`, a person's label. Wins over `score` |
 | `score` | eval | One of | A judge's score, 0 to 1. A pass from 0.6 |
 | `succeeded` | production | Yes | `true` when the task ended in the right result |
@@ -24,6 +25,7 @@ One file per AI feature, as CSV or as JSONL (one JSON object per line; nested ke
 |---|---|
 | Held-out pass rate | holdout eval rows that pass, over holdout eval rows, latest version |
 | Development pass rate | the same on development rows, shown beside the held-out rate, never as the headline |
+| Held-out cases passed every run | holdout cases whose every run passed, over holdout cases, latest version; counted, never estimated as a power of the pass rate. Only with 2 or more runs per case |
 | Tasks finished without a person (autonomy) | production rows with `succeeded` true and `human_stepped_in` false, over production rows |
 | Cost per task | Not computed. Cited from the loop record's `cost` key (cost-budget-check owns it), or "cost not checked: run cost-budget-check" |
 
