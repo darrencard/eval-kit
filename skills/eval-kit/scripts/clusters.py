@@ -61,6 +61,11 @@ def keywords(text: str) -> list[str]:
     return list(seen)
 
 
+def label(t: Trace) -> str:
+    """A trace's name in a cluster: kind and id, and the trial when the case ran more than once."""
+    return f"{t.kind}:{t.id}#{t.trial}" if t.trial else f"{t.kind}:{t.id}"
+
+
 def failures(traces: list[Trace], version: str) -> list[Trace]:
     """The traces of one version that may be read: development eval failures, and production tasks that failed or
     needed a person. Held-out cases are excluded by design."""
@@ -70,7 +75,7 @@ def failures(traces: list[Trace], version: str) -> list[Trace]:
             continue
         if (t.kind == "eval" and t.split == "development" and not t.is_pass) or (t.kind == "production" and (not t.succeeded or t.human_stepped_in)):
             out.append(t)
-    return sorted(out, key=lambda t: (t.kind, t.id))
+    return sorted(out, key=lambda t: (t.kind, t.id, t.trial))
 
 
 def passes(traces: list[Trace], version: str) -> list[Trace]:
@@ -116,11 +121,11 @@ def cluster(failed: list[Trace], passed: list[Trace] | None = None) -> list[dict
                 best, best_n = g, n
         if best is not None:
             best["traces"].append(t)
-            best["members"].append(f"{t.kind}:{t.id}")
+            best["members"].append(label(t))
             best["kw"].append(kw)
             best["sig"].update(kw)
         else:
-            groups.append({"members": [f"{t.kind}:{t.id}"], "traces": [t], "kw": [kw], "sig": set(kw)})
+            groups.append({"members": [label(t)], "traces": [t], "kw": [kw], "sig": set(kw)})
 
     total = len(failed) or 1
     out = []
@@ -142,8 +147,8 @@ def cluster(failed: list[Trace], passed: list[Trace] | None = None) -> list[dict
                 "members": sorted(g["members"]),
                 # Two traces to read, so a person names the mode from what went wrong, not from the terms alone.
                 "examples": [
-                    {"trace": f"{t.kind}:{t.id}", "text": _clip(" / ".join(x for x in (t.output, t.note) if x) or t.input)}
-                    for t in sorted(g["traces"], key=lambda t: (t.kind, t.id))[:EXAMPLES]
+                    {"trace": label(t), "text": _clip(" / ".join(x for x in (t.output, t.note) if x) or t.input)}
+                    for t in sorted(g["traces"], key=lambda t: (t.kind, t.id, t.trial))[:EXAMPLES]
                 ],
             }
         )

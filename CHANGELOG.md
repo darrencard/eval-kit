@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.4.0, 2026-12-02
+
+- **Runs each case more than once.** An optional `trial` column: the same eval case can run k times in a version, keyed by (kind, version, id, trial). Every case in a version runs the same number of times, or the file is refused naming the case; a trial on a production row is refused; a repeated case with no `trial` column points at the column. Files without the column read exactly as before (`evals.csv`, `report.md` and the page byte-identical on the Acme fixture apart from the version string).
+- **Held-out cases passed every run.** With k of 2 or more, the share of held-out cases that passed all k runs, counted from the runs (never p^k: runs of one case are not independent), with a 95% Wilson interval on cases, and the counts that passed only sometimes and never. On the page ("Right every time"), in the Markdown twin, the ledger and the `evals` key (`every_run_rate@VERSION`, with `trials`). Held-out case ids stay unread; development cases that pass only sometimes are listed.
+- **The pass-rate interval is read on cases** when cases run more than once, so k runs never claim k times the evidence. In `evals.csv`, `cases` and `passed` count runs, so the Leader Report's rate matches eval-kit's; the columns are unchanged.
+- **The brief can judge it:** a metric naming every run, every time, all runs or pass^k judges the every-run rate on the same check rule. With one run per case it is not computed and the line says to add the `trial` column.
+- **Promotion with several runs** counts only clean flips: a new failure passed every run before and none now; a gain the reverse. A case that slips from every run to some is named as newly flaky and does not block. One run per case reads as before.
+- Failure clusters name a trace's trial (`eval:q012#3`).
+- New illustrative fixture `acme_quote_trials.csv` (100 cases, 5 runs each, two versions) and `acme_brief_every_run.md`. 12 tests. No pass@k: whether a feature can do something at all is not a landing question.
+- Scope: dacard-os `plans/eval-kit-pass-k-scope-2026-12.md` (V1), from Vercel, "Agents are users, so your software needs evals", 16 Nov 2026.
+
 ## 0.3.7, 2026-11-27
 
 - One rule for the page, the stored `evals.status` and the CI gate, in one function, `evalcore.check_word`, read by `report.py`, `render_html.py` and `landing.py`: meets target only when the likely range's low end clears the target, below target only when its high end is under it, otherwise not confirmed: too close to call. 21 of 30 at an 80% target (70%, range 52.1% to 83.3%) now reads too close to call in the status too, not below target; its reason gives the case count that would confirm it below. `blocking` is unchanged: a new held-out failure, or a rate more than 10 points under target.

@@ -310,7 +310,24 @@ def due_date(as_of: str, by: str | None) -> str:
 
 def figures(report: dict, evals: dict | None, latest: dict) -> str:
     lo, hi = latest["pass_ci"]
-    rows = [("Test cases kept back", f"<b>{latest['passed']} of {latest['cases']} pass, {pct(latest['pass_rate'])}</b>. Likely range {pct(lo)} to {pct(hi)}.")]
+    if latest.get("trials", 1) < 2:
+        rows = [
+            ("Test cases kept back", f"<b>{latest['passed']} of {latest['cases']} pass, {pct(latest['pass_rate'])}</b>. Likely range {pct(lo)} to {pct(hi)}.")
+        ]
+    else:
+        e, f = latest["every_run_ci"]
+        rows = [
+            (
+                "Test cases kept back",
+                f"<b>{latest['passed']} of {latest['cases']} runs pass, {pct(latest['pass_rate'])}</b> "
+                f"({latest['case_count']} cases, {latest['trials']} runs each). Likely range {pct(lo)} to {pct(hi)}.",
+            ),
+            (
+                "Right every time",
+                f"<b>{latest['every_run_passed']} of {latest['case_count']} cases pass all {latest['trials']} runs, {pct(latest['every_run_rate'])}</b>. "
+                f"Likely range {pct(e)} to {pct(f)}. {latest['flaky']} pass only sometimes; {latest['always_failed']} never pass.",
+            ),
+        ]
     if latest["dev_pass_rate"] is not None:
         rows.append(
             (
@@ -337,6 +354,8 @@ def figures(report: dict, evals: dict | None, latest: dict) -> str:
         text = f"{esc(p['challenger'])} {verb} {esc(p['champion'])}: {esc(plain(p['reason']))}."
         if p["within_noise"]:
             text += " The two likely ranges overlap, so read the gain as direction, not size."
+        if p.get("newly_flaky"):
+            text += f" {len(p['newly_flaky'])} case(s) it got right every time before now pass only sometimes."
         rows.append(("New version", text))
     if evals:
         a = evals["against_brief"]
